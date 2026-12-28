@@ -1,9 +1,12 @@
 import base64
 import io
+import ipaddress
 import os
+import re
 import time
 import uuid
 from typing import Any
+from urllib.parse import urlparse
 
 import numpy as np
 import requests
@@ -14,7 +17,19 @@ try:
 except ImportError:  # pragma: no cover - allows syntax/unit check outside ComfyUI venv
     torch = None
 
-DEFAULT_BASE_URL = "https://orvado.dev/v1"
+try:
+    import folder_paths
+except ImportError:  # pragma: no cover - outside ComfyUI runtime
+    folder_paths = None
+
+OFFICIAL_BASE_URL = "https://orvado.dev/v1"
+ALLOWED_API_HOSTS = frozenset({"orvado.dev", "api.orvado.dev"})
+ALLOWED_MEDIA_HOST_SUFFIXES = (
+    "orvado.dev",
+    ".orvado.dev",
+    ".r2.dev",
+    ".r2.cloudflarestorage.com",
+)
 
 VIDEO_MODELS = [
     "kling-4.0",
@@ -51,6 +66,73 @@ def _resolve_api_key(api_key: str) -> str:
     return key
 
 
+def _resolve_base_url() -> str:
+    """Return the official Orvado API base URL, or an operator-configured env override."""
+    raw = os.environ.get("ORVADO_BASE_URL", "").strip() or OFFICIAL_BASE_URL
+    parsed = urlparse(raw)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not host:
+        raise ValueError("ORVADO_BASE_URL must be a valid https URL.")
+    if not os.environ.get("ORVADO_BASE_URL", "").strip() and host not in ALLOWED_API_HOSTS:
+        raise ValueError("API base URL must target an official Orvado host.")
+    return raw.rstrip("/")
+
+
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def _validate_media_url(url: str) -> str:
+    """Ensure media downloads only use HTTPS URLs on Orvado's service/storage hosts."""
+    parsed = urlparse((url or "").strip())
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not host or _is_ip_literal(host):
+        raise ValueError("Refusing to fetch media from non-HTTPS or IP-literal URL.")
+    if parsed.username or parsed.password:
+        raise ValueError("Refusing to fetch media URL containing embedded credentials.")
+
+    extra_hosts = [
+        h.strip().lower()
+        for h in os.environ.get("ORVADO_ALLOWED_MEDIA_HOSTS", "").split(",")
+        if h.strip()
+    ]
+    allowed = any(
+        host == suffix.lstrip(".") or (suffix.startswith(".") and host.endswith(suffix))
+        for suffix in ALLOWED_MEDIA_HOST_SUFFIXES
+    ) or host in extra_hosts
+    if not allowed:
+        raise ValueError(f"Refusing to fetch media from untrusted host: {host}")
+    return url.strip()
+
+
+def _safe_output_path(model: str, task_id: str) -> str:
+    """Resolve a sanitized MP4 path strictly inside ComfyUI's output directory."""
+    if folder_paths is not None and hasattr(folder_paths, "get_output_directory"):
+        out_dir = folder_paths.get_output_directory()
+    else:
+        out_dir = os.path.join(os.getcwd(), "output")
+    os.makedirs(out_dir, exist_ok=True)
+    real_out_dir = os.path.realpath(out_dir)
+
+    safe_model = re.sub(r"[^A-Za-z0-9._-]", "_", model)[:64] or "video"
+    safe_task = re.sub(r"[^A-Za-z0-9_-]", "", task_id)[:64] or uuid.uuid4().hex[:16]
+    filename = f"orvado_{safe_model}_{safe_task}.mp4"
+    target = os.path.realpath(os.path.join(real_out_dir, filename))
+    if os.path.commonpath([real_out_dir, target]) != real_out_dir:
+        raise ValueError("Resolved output path escapes ComfyUI output directory.")
+    return target
+
+
+def _check_response_ok(resp: requests.Response, action: str) -> None:
+    """Raise a concise error without echoing raw upstream response bodies."""
+    if not resp.ok:
+        raise RuntimeError(f"Orvado {action} request failed with HTTP {resp.status_code}.")
+
+
 class OrvadoVideoGenerate:
     """Generate AI videos via Orvado's durable /v1/async/videos endpoint."""
 
@@ -71,9 +153,8 @@ class OrvadoVideoGenerate:
             },
             "optional": {
                 "api_key": ("STRING", {"default": ""}),
-                "base_url": ("STRING", {"default": DEFAULT_BASE_URL}),
                 "first_frame_url": ("STRING", {"default": ""}),
-                "download_dir": ("STRING", {"default": ""}),
+                "save_to_output": ("BOOLEAN", {"default": False}),
                 "max_wait_seconds": ("INT", {"default": 300, "min": 30, "max": 1200}),
             },
         }
@@ -86,13 +167,12 @@ class OrvadoVideoGenerate:
         resolution: str,
         aspect_ratio: str,
         api_key: str = "",
-        base_url: str = DEFAULT_BASE_URL,
         first_frame_url: str = "",
-        download_dir: str = "",
+        save_to_output: bool = False,
         max_wait_seconds: int = 300,
     ) -> tuple[str, str, str, float]:
         key = _resolve_api_key(api_key)
-        base = (base_url or DEFAULT_BASE_URL).rstrip("/")
+        base = _resolve_base_url()
         headers = {
             "Authorization": f"Bearer {key}",
             "Content-Type": "application/json",
@@ -109,11 +189,11 @@ class OrvadoVideoGenerate:
             payload["first_frame"] = first_frame_url.strip()
 
         submit = requests.post(f"{base}/async/videos", headers=headers, json=payload, timeout=60)
-        submit.raise_for_status()
+        _check_response_ok(submit, "video submit")
         task = submit.json()
         task_id = str(task.get("id", ""))
         if not task_id:
-            raise RuntimeError(f"Unexpected Orvado video response: {task}")
+            raise RuntimeError("Orvado video submit response did not include a task id.")
 
         deadline = time.monotonic() + max_wait_seconds
         poll_headers = {"Authorization": f"Bearer {key}"}
@@ -122,29 +202,28 @@ class OrvadoVideoGenerate:
             if status == "completed":
                 break
             if status == "failed":
-                err = task.get("error") or {}
-                raise RuntimeError(f"Orvado video failed (refunded if unbilled): {err}")
+                err_code = str((task.get("error") or {}).get("code") or "generation_failed")
+                raise RuntimeError(f"Orvado video generation failed ({err_code}).")
             time.sleep(5)
             poll = requests.get(f"{base}/async/videos/{task_id}", headers=poll_headers, timeout=30)
-            poll.raise_for_status()
+            _check_response_ok(poll, "video poll")
             task = poll.json()
 
         if task.get("status") != "completed":
-            raise TimeoutError(f"Timed out waiting for Orvado task {task_id} (last status={task.get('status')})")
+            raise TimeoutError(f"Timed out waiting for Orvado video task (status={task.get('status')}).")
 
         videos = (task.get("result") or {}).get("videos") or []
         if not videos or not videos[0].get("url"):
-            raise RuntimeError(f"Orvado task {task_id} completed without video URL: {task}")
+            raise RuntimeError("Orvado video task completed without a video URL.")
 
-        video_url = str(videos[0]["url"])
+        video_url = _validate_media_url(str(videos[0]["url"]))
         cost_usd = float(task.get("final_cost_usd") or task.get("cost_usd") or 0.0)
         local_path = ""
 
-        if download_dir.strip():
-            os.makedirs(download_dir.strip(), exist_ok=True)
-            local_path = os.path.join(download_dir.strip(), f"orvado_{model}_{task_id}.mp4")
-            dl = requests.get(video_url, timeout=120)
-            dl.raise_for_status()
+        if save_to_output:
+            local_path = _safe_output_path(model, task_id)
+            dl = requests.get(video_url, timeout=120, allow_redirects=False)
+            _check_response_ok(dl, "video download")
             with open(local_path, "wb") as f:
                 f.write(dl.content)
 
@@ -173,7 +252,6 @@ class OrvadoImageGenerate:
             },
             "optional": {
                 "api_key": ("STRING", {"default": ""}),
-                "base_url": ("STRING", {"default": DEFAULT_BASE_URL}),
             },
         }
 
@@ -184,31 +262,32 @@ class OrvadoImageGenerate:
         size: str,
         quality: str,
         api_key: str = "",
-        base_url: str = DEFAULT_BASE_URL,
     ) -> tuple[Any, str]:
         key = _resolve_api_key(api_key)
-        base = (base_url or DEFAULT_BASE_URL).rstrip("/")
+        base = _resolve_base_url()
         resp = requests.post(
             f"{base}/images/generations",
             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
             json={"model": model, "prompt": prompt, "size": size, "quality": quality, "n": 1},
             timeout=180,
         )
-        resp.raise_for_status()
+        _check_response_ok(resp, "image generation")
         data = resp.json().get("data") or []
         if not data:
-            raise RuntimeError(f"Empty image response from Orvado: {resp.text[:300]}")
+            raise RuntimeError("Orvado image generation returned an empty data array.")
 
         item = data[0]
         image_url = str(item.get("url") or "")
         if item.get("b64_json"):
             raw = base64.b64decode(item["b64_json"])
         elif image_url:
-            img_resp = requests.get(image_url, timeout=60)
-            img_resp.raise_for_status()
+            validated_url = _validate_media_url(image_url)
+            img_resp = requests.get(validated_url, timeout=60, allow_redirects=False)
+            _check_response_ok(img_resp, "image download")
             raw = img_resp.content
+            image_url = validated_url
         else:
-            raise RuntimeError("Orvado image response contained neither url nor b64_json")
+            raise RuntimeError("Orvado image response contained neither url nor b64_json.")
 
         pil_img = Image.open(io.BytesIO(raw)).convert("RGB")
         arr = np.array(pil_img, dtype=np.float32) / 255.0
