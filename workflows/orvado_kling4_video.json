@@ -1,0 +1,83 @@
+{
+  "last_node_id": 2,
+  "last_link_id": 0,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "OrvadoVideoGenerate",
+      "pos": [120, 140],
+      "size": [420, 340],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "video_url",
+          "type": "STRING",
+          "links": null,
+          "slot_index": 0
+        },
+        {
+          "name": "local_path",
+          "type": "STRING",
+          "links": null,
+          "slot_index": 1
+        },
+        {
+          "name": "task_id",
+          "type": "STRING",
+          "links": null,
+          "slot_index": 2
+        },
+        {
+          "name": "cost_usd",
+          "type": "FLOAT",
+          "links": null,
+          "slot_index": 3
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "OrvadoVideoGenerate"
+      },
+      "widgets_values": [
+        "kling-4.0",
+        "Cinematic drone tracking shot over a neon-lit futuristic Tokyo street in rain, 35mm film grain, realistic reflections on wet asphalt",
+        5,
+        "720p",
+        "16:9",
+        "",
+        "",
+        true,
+        300
+      ]
+    },
+    {
+      "id": 2,
+      "type": "Note",
+      "pos": [580, 140],
+      "size": [340, 200],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "properties": {
+        "text": ""
+      },
+      "widgets_values": [
+        "Orvado Kling 4.0 Video Workflow\n\n1. Set ORVADO_API_KEY in your environment (or paste it into the optional api_key field).\n2. save_to_output is enabled: finished MP4 files are saved to ComfyUI/output/orvado_kling-4.0_<task_id>.mp4.\n3. Live pricing: Kling 4.0 is $0.107/s (720p) or $0.15/s (1080p) at https://orvado.dev/v1/pricing."
+      ],
+      "color": "#232",
+      "bgcolor": "#353"
+    }
+  ],
+  "links": [],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 1,
+      "offset": [0, 0]
+    }
+  },
+  "version": 0.4
+}
