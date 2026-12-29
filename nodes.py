@@ -24,12 +24,13 @@ except ImportError:  # pragma: no cover - outside ComfyUI runtime
 
 OFFICIAL_BASE_URL = "https://orvado.dev/v1"
 ALLOWED_API_HOSTS = frozenset({"orvado.dev", "api.orvado.dev"})
-ALLOWED_MEDIA_HOST_SUFFIXES = (
+# Orvado's own hosts plus the one Cloudflare R2 account that stores finished videos.
+# Shared suffixes such as ".r2.dev" are not listed: anyone can publish a bucket there.
+ALLOWED_MEDIA_HOSTS = frozenset({
     "orvado.dev",
-    ".orvado.dev",
-    ".r2.dev",
-    ".r2.cloudflarestorage.com",
-)
+    "4d5da285f21c4b624408ec0537fb9b68.r2.cloudflarestorage.com",
+})
+ALLOWED_MEDIA_HOST_SUFFIX = ".orvado.dev"
 
 VIDEO_MODELS = [
     "kling-4.0",
@@ -100,10 +101,11 @@ def _validate_media_url(url: str) -> str:
         for h in os.environ.get("ORVADO_ALLOWED_MEDIA_HOSTS", "").split(",")
         if h.strip()
     ]
-    allowed = any(
-        host == suffix.lstrip(".") or (suffix.startswith(".") and host.endswith(suffix))
-        for suffix in ALLOWED_MEDIA_HOST_SUFFIXES
-    ) or host in extra_hosts
+    allowed = (
+        host in ALLOWED_MEDIA_HOSTS
+        or host.endswith(ALLOWED_MEDIA_HOST_SUFFIX)
+        or host in extra_hosts
+    )
     if not allowed:
         raise ValueError(f"Refusing to fetch media from untrusted host: {host}")
     return url.strip()
